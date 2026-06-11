@@ -17,6 +17,20 @@
   } catch (e) { return undefined; }
   try {
     var AD = __VIBE_ADS_AD__;
+    // AD_ID is the current ad's stable identifier (rotation key). Derived
+    // from CORR when the block first boots and updated by pollAd on every
+    // served rotation. Mirrors claude-code/block.asset.js so the rotation
+    // signature compares the same way on both surfaces.
+    var AD_ID = (typeof __VIBE_ADS_CORR__ === "string"
+      && __VIBE_ADS_CORR__.lastIndexOf(".") > 0)
+      ? __VIBE_ADS_CORR__.substring(0, __VIBE_ADS_CORR__.lastIndexOf("."))
+      : "";
+    // ICON_URL is the advertiser's icon URL for the CURRENT ad. Codex's
+    // buildAd() doesn't render an icon today (the inline 'K' SVG is the
+    // placeholder), but pollAd stashes the value for parity with the
+    // CC block and so a future template that grows an icon slot picks
+    // up the right URL automatically.
+    var ICON_URL = "";
     var CLICKURL = __VIBE_ADS_CLICKURL__;
     var CLICKTOKEN = __VIBE_ADS_CLICKTOKEN__;
     var CORR = __VIBE_ADS_CORR__, DEBUG = __VIBE_ADS_DEBUG__;
@@ -457,19 +471,116 @@
 
     setInterval(function () {
       try {
-        var now = Date.now();
-        var row = findRow();
-        if (row && isThinkingRow(row)) {
-          paint(row);
-        } else if (overlay && (now - lastSeenMs) > GRACE_MS) {
-          dlog("codex.idle", { sinceMs: now - lastSeenMs });
-          dropOverlay(); t0 = 0; frameN = 0;
+        // No-serve (host /ad gate — see pollAd / enterNoServe): the host has
+        // signalled a confirmed kill / disable / serving-gate refusal. Never
+        // paint or keep an overlay, even with a live shimmer (wave 2, audit
+        // #3). Biased toward HIDE: a stuck overlay is the failure that's
+        // burned us repeatedly; a missed show is mild. pollAd re-arms on the
+        // next served payload.
+        if (_noServe) {
+          if (overlay) { dropOverlay(); lastRow = null; }
+        } else {
+          var now = Date.now();
+          var row = findRow();
+          if (row && isThinkingRow(row)) {
+            paint(row);
+          } else if (overlay && (now - lastSeenMs) > GRACE_MS) {
+            dlog("codex.idle", { sinceMs: now - lastSeenMs });
+            dropOverlay(); t0 = 0; frameN = 0;
+          }
         }
       } catch (e) {
         dlog("codex.looperr",
           { msg: String(e && e.message || e).slice(0, 160) });
       }
     }, 80);
+
+    // Live ad refresh (mirrors claude-code/block.asset.js pollAd). The codex
+    // block is baked-once at applyPatch time (var AD/CLICKURL are closure
+    // constants); the extension rotates the file on every interval, but a
+    // running codex webview never re-reads it — without this poll the
+    // spinner ad is "frozen to the first company" for the life of the
+    // webview, while the web dashboard rotates normally. We poll the
+    // loopback /ad every 10s and swap AD/CLICKURL in place so the next
+    // paint() renders the fresh creative without a VS Code reload.
+    //
+    // Empty payload = the host's no-serve signal (kill / disable / gate
+    // refusal). Debounced to two consecutive reads so a single rotation
+    // race can't tear down a still-serving install. A fetch ERROR never
+    // reaches the no-serve path — keep-last-ad is preserved across
+    // transient network.
+    //
+    // The icon field is stored for parity with the CC block; codex's
+    // buildAd() doesn't render one today, so a rotation that changes
+    // only the icon is intentionally a no-op visually until the codex
+    // template grows an icon slot.
+    var _noServe = false;
+    var _adEmptyPolls = 0;
+    function enterNoServe() {
+      if (_noServe) return;
+      _noServe = true;
+      dlog("codex.no_serve", { corr: CORR });
+      if (overlay) { dropOverlay(); lastRow = null; }
+    }
+    function pollAd() {
+      try {
+        fetch(BASE + "/ad").then(function (r) { return r.json(); })
+          .then(function (j) {
+            if (!j || !j.adText) {
+              // SUCCESSFUL response, no ad = the host's no-serve signal.
+              // A fetch ERROR (caught below) keeps the last ad.
+              _adEmptyPolls++;
+              if (_adEmptyPolls >= 2) enterNoServe();
+              return;
+            }
+            _adEmptyPolls = 0;
+            if (_noServe) {
+              // Host resumed serving (possibly the SAME creative). Re-arm:
+              // the dropped overlay re-mounts on the next active paint()
+              // and a fresh view session opens.
+              _noServe = false;
+              dlog("codex.serve_resume", { adId: j.adId });
+            }
+            // change check mirrors CC: adId, adText, clickUrl, iconUrl.
+            // Codex does not render an icon today, but icon-only changes
+            // still need to hydrate the current sponsor object so the next
+            // template revision picks up the live icon without a reload.
+            var changed = (j.adId && j.adId !== AD_ID) || (j.adText !== AD)
+              || (j.clickUrl !== CLICKURL) || (j.iconUrl !== ICON_URL);
+            if (!changed) return;
+            dlog("codex.rotated", { fromId: AD_ID, toId: j.adId,
+              from: AD, to: j.adText });
+            AD_ID = j.adId || AD_ID;
+            AD = j.adText;
+            CLICKURL = j.clickUrl || "";
+            ICON_URL = j.iconUrl || "";
+            // Reset the view-time session so the old ad's accumulated time
+            // does NOT carry over to the new ad's billing. Mirrors CC.
+            _vt = Object.create(null);
+            // Force the next paint to re-emit impression_rendered /
+            // impression_viewable (the banner's render-once flag is the
+            // overlay's _sent). Without resetting _sent, a post-rotation
+            // paint of the same row would skip the new ad's render ping.
+            _sent = false;
+            // Drop the overlay so the next active paint() rebuilds it with
+            // the new AD/CLICKURL in the inner HTML. The text change in
+            // buildAd() would otherwise be picked up by the next frame's
+            // innerHTML-diff, but a forced drop is unambiguous and matches
+            // the no-serve drop path's visual reset.
+            if (overlay) { dropOverlay(); lastRow = null; }
+            dlog("codex.rotated.applied", { corr: CORR, adId: AD_ID });
+          }).catch(function () {
+            // Fetch ERROR (loopback unreachable / transient network): keep
+            // the last ad — deliberately NOT the no-serve signal. A
+            // future two-consecutive-errors policy can layer on top.
+          });
+      } catch (e) { /* ignore */ }
+    }
+    setInterval(pollAd, 10000);
+    // Also poll once shortly after start to catch any rotation that
+    // happened between patch-time and now (the same edge CC's pollAd
+    // closes).
+    setTimeout(pollAd, 5000);
   } catch (__vibeads) {
     try {
       var D = __VIBE_ADS_DEBUG__, C = __VIBE_ADS_CORR__,
